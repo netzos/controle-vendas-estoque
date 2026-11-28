@@ -779,10 +779,39 @@ export const setHandoverDate = defineService({
  * da venda e dizer o motivo. Número, pagamentos, estoque e etapas não mudam;
  * o antes, o depois e quem trocou ficam no histórico de alterações.
  */
+const brDay = (d: string) => d.split("-").reverse().join("/");
+
+/** Confere a troca de dia (melhoria 28: as mensagens trazem o dia atual da venda). */
+async function checkDateChange(tx: Tx, input: { id: string; soldOn: string; confirmNumber: number }, lock: boolean) {
+  const found = await tx.query<{ number: number; status: string; total: string; oldDay: string; today: string; customerName: string | null }>(
+    `SELECT s.number, s.status, s.total::text AS total, c.name AS "customerName",
+            (s.sold_at AT TIME ZONE o.timezone)::date::text AS "oldDay",
+            (now() AT TIME ZONE o.timezone)::date::text AS today
+       FROM controle_vendas_estoque.sales s JOIN controle_vendas_estoque.organizations o ON o.id = s.organization_id
+       LEFT JOIN controle_vendas_estoque.customers c ON c.id = s.customer_id
+      WHERE s.id = $1${lock ? " FOR UPDATE OF s" : ""}`,
+    [input.id],
+  );
+  const sale = found.rows[0];
+  if (!sale) throw notFound("Venda");
+  if (sale.status === "cancelled") throw new AppError("conflict", `A venda nº ${sale.number} está cancelada.`);
+  if (input.confirmNumber !== sale.number) {
+    throw new AppError("invalid_input", `Para confirmar, digite o número desta venda (${sale.number}). Ela está em ${brDay(sale.oldDay)}.`);
+  }
+  if (Number.isNaN(Date.parse(input.soldOn))) throw new AppError("invalid_input", "Data inválida.");
+  if (input.soldOn > sale.today) {
+    throw new AppError("invalid_input", `A data da venda não pode ser no futuro. A venda nº ${sale.number} está em ${brDay(sale.oldDay)}.`);
+  }
+  if (input.soldOn === sale.oldDay) {
+    throw new AppError("invalid_input", `A venda nº ${sale.number} já está em ${brDay(sale.oldDay)}, nada a alterar.`);
+  }
+  return sale;
+}
+
 export const changeSaleDate = defineService({
   name: "sales.change_date",
   description:
-    "Troca o dia em que uma venda já registrada aconteceu (ex.: lançada hoje, mas foi dia 22). Só para quem pode cancelar vendas. Exige repetir o número da venda (confirmNumber) e o motivo. Não aceita data no futuro. Número, pagamentos, estoque e etapas continuam iguais.",
+    "Troca o dia em que uma venda já registrada aconteceu (ex.: lançada hoje, mas foi dia 22). Só para quem pode cancelar vendas. Exige repetir o número da venda (confirmNumber) e o motivo. Não aceita data no futuro. Número, pagamentos, estoque e etapas continuam iguais. Antes de propor, consulte a venda no sistema e não afirme o dia dela sem conferir; o cartão já mostra o dia atual e o novo.",
   permission: "sales.cancel",
   risk: 3,
   input: z.object({
@@ -791,24 +820,13 @@ export const changeSaleDate = defineService({
     confirmNumber: z.coerce.number().int("Digite o número da venda."),
     reason: z.string().trim().min(5, "Diga o motivo da troca (pelo menos 5 letras).").max(300),
   }),
+  async preview(tx, _actor, input) {
+    const sale = await checkDateChange(tx, input, false);
+    const who = sale.customerName ? ` (${sale.customerName})` : "";
+    return { title: `Trocar o dia da venda nº ${sale.number}${who}: de ${brDay(sale.oldDay)} para ${brDay(input.soldOn)}. Motivo: ${input.reason}` };
+  },
   async handler({ tx, audit, emit }, input) {
-    const found = await tx.query<{ number: number; status: string; total: string; oldDay: string; today: string }>(
-      `SELECT s.number, s.status, s.total::text AS total,
-              (s.sold_at AT TIME ZONE o.timezone)::date::text AS "oldDay",
-              (now() AT TIME ZONE o.timezone)::date::text AS today
-         FROM controle_vendas_estoque.sales s JOIN controle_vendas_estoque.organizations o ON o.id = s.organization_id
-        WHERE s.id = $1 FOR UPDATE OF s`,
-      [input.id],
-    );
-    const sale = found.rows[0];
-    if (!sale) throw notFound("Venda");
-    if (sale.status === "cancelled") throw new AppError("conflict", `A venda nº ${sale.number} está cancelada.`);
-    if (input.confirmNumber !== sale.number) {
-      throw new AppError("invalid_input", `Para confirmar, digite o número desta venda (${sale.number}).`);
-    }
-    if (Number.isNaN(Date.parse(input.soldOn))) throw new AppError("invalid_input", "Data inválida.");
-    if (input.soldOn > sale.today) throw new AppError("invalid_input", "A data da venda não pode ser no futuro.");
-    if (input.soldOn === sale.oldDay) throw new AppError("invalid_input", "A venda já está com esse dia.");
+    const sale = await checkDateChange(tx, input, true);
 
     // Voltou para o dia do lançamento: usa a hora real do lançamento; outro dia: meio-dia.
     await tx.query(
@@ -819,12 +837,11 @@ export const changeSaleDate = defineService({
         WHERE s.id = $1 AND o.id = s.organization_id`,
       [input.id, input.soldOn],
     );
-    const br = (d: string) => d.split("-").reverse().join("/");
     await audit({
       action: "sale.change_date",
       entityType: "sale",
       entityId: input.id,
-      summary: `Venda nº ${sale.number}: dia trocado de ${br(sale.oldDay)} para ${br(input.soldOn)} (${input.reason})`,
+      summary: `Venda nº ${sale.number}: dia trocado de ${brDay(sale.oldDay)} para ${brDay(input.soldOn)} (${input.reason})`,
       before: { soldOn: sale.oldDay },
       after: { soldOn: input.soldOn, reason: input.reason },
     });
