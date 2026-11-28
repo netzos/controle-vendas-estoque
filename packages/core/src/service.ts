@@ -30,6 +30,30 @@ export interface ServiceDefinition<S extends z.ZodType, O> {
   risk: RiskLevel;
   input: S;
   handler(ctx: ServiceContext, input: z.output<S>): Promise<O>;
+  /**
+   * Opcional, só leitura: confere os dados antes de a IA mostrar o cartão de
+   * confirmação. Lança AppError para barrar a proposta; devolve `title` para
+   * trocar o texto do cartão por um feito com os dados reais.
+   */
+  preview?(tx: Tx, actor: Actor, input: z.output<S>): Promise<{ title?: string }>;
+}
+
+/** Roda o `preview` do serviço (se houver) dentro da organização, sem gravar nada. */
+export async function previewService<S extends z.ZodType, O>(
+  db: Db,
+  service: ServiceDefinition<S, O>,
+  actor: Actor,
+  rawInput: z.input<S>,
+): Promise<{ title?: string }> {
+  if (!service.preview) return {};
+  if (service.permission && !can(actor, service.permission)) throw forbidden();
+  const input = parseInput(service.input, rawInput);
+  const preview = service.preview;
+  try {
+    return await withTenant(db, { organizationId: actor.organizationId, userId: actor.userId }, (tx) => preview(tx, actor, input));
+  } catch (err) {
+    throw fromPgError(err);
+  }
 }
 
 export function defineService<S extends z.ZodType, O>(def: ServiceDefinition<S, O>): ServiceDefinition<S, O> {

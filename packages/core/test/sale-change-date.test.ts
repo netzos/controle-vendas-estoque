@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { changeSaleDate, createProduct, createSale, getSale, listSales, listUnits, runService, type Actor } from "../src/index.ts";
+import { changeSaleDate, createProduct, createSale, getSale, listSales, listUnits, previewService, runService, type Actor } from "../src/index.ts";
 import { actorFor, addUserWithRole, seedCompany, setupTestDb, type TestDb } from "./helpers.ts";
 
 // Melhoria 27: trocar o dia de uma venda já registrada.
@@ -54,6 +54,29 @@ describe("trocar o dia da venda", () => {
     await assert.rejects(runService(t.app, changeSaleDate, owner, { id: v.id, soldOn: day(-1), confirmNumber: v.number, reason: "" }));
     const seller = await addUserWithRole(t.app, owner, "sales", "Vendedor");
     await assert.rejects(runService(t.app, changeSaleDate, seller.actor, { id: v.id, soldOn: day(-1), confirmNumber: v.number, reason: "sem permissão" }));
+    const s = await runService(t.app, getSale, owner, { id: v.id });
+    assert.equal(dayOf(s.soldAt), day(0));
+  });
+
+  // Melhoria 28: o cartão da Netz mostra "de X para Y" e barra o mesmo dia.
+  it("prévia mostra o dia atual e o novo, e barra troca para o mesmo dia", async () => {
+    const v = await runService(t.app, createSale, owner, { paymentMethod: "pix", items: [{ productId: lata, quantity: "1" }] });
+    const br = (iso: string) => `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}`;
+    const p = await previewService(t.app, changeSaleDate, owner, { id: v.id, soldOn: day(-2), confirmNumber: v.number, reason: "foi antes" });
+    assert.ok(p.title?.includes(`de ${br(day(0))} para ${br(day(-2))}`), p.title);
+    assert.ok(p.title?.includes(`nº ${v.number}`));
+    await assert.rejects(
+      previewService(t.app, changeSaleDate, owner, { id: v.id, soldOn: day(0), confirmNumber: v.number, reason: "mesmo dia" }),
+      new RegExp(`já está em ${br(day(0))}`),
+    );
+    await assert.rejects(
+      runService(t.app, changeSaleDate, owner, { id: v.id, soldOn: day(0), confirmNumber: v.number, reason: "mesmo dia" }),
+      /nada a alterar/,
+    );
+    await assert.rejects(
+      previewService(t.app, changeSaleDate, owner, { id: v.id, soldOn: day(-1), confirmNumber: v.number + 1, reason: "número errado" }),
+      new RegExp(`Ela está em ${br(day(0))}`),
+    );
     const s = await runService(t.app, getSale, owner, { id: v.id });
     assert.equal(dayOf(s.soldAt), day(0));
   });

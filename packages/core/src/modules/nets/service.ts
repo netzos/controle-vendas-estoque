@@ -5,7 +5,7 @@ import { withTenant } from "@erp/db";
 import { z } from "zod";
 import { can, resolveActor, type Actor, type Channel } from "../../context.ts";
 import { AppError, forbidden, parseInput } from "../../errors.ts";
-import { runService } from "../../service.ts";
+import { previewService, runService } from "../../service.ts";
 import { agentComplementImprovement, agentCreateImprovement, agentListImprovements } from "../improvements/service.ts";
 import { cleanReply } from "./clean.ts";
 import { currentNetsManual } from "./guidance.ts";
@@ -302,7 +302,11 @@ async function runTool(db: Db, actor: Actor, tools: NetsTool[], block: Anthropic
     if (proposed) return { content: "Já existe uma ação esperando confirmação neste turno. Proponha uma ação por vez.", isError: true };
     // Valida agora para a Netz corrigir antes de mostrar o cartão.
     parseInput(tool.service.input, args);
-    const title = typeof _resumo === "string" && _resumo.trim() ? _resumo.trim().slice(0, 300) : tool.service.description;
+    // Serviços com `preview` conferem os dados reais (ex.: dia atual da venda)
+    // e podem barrar a proposta ou dar o texto do cartão.
+    const preview = await previewService(db, tool.service, actor, args);
+    const title =
+      preview.title ?? (typeof _resumo === "string" && _resumo.trim() ? _resumo.trim().slice(0, 300) : tool.service.description);
     return {
       content: "Proposta pronta: a pessoa vai ver um cartão para confirmar ou cancelar. Termine a resposta dizendo o que vai acontecer; não diga que já foi feito.",
       action: { tool: tool.name, service: tool.service.name, title, input: args, ...(_continua === true ? { next: true } : {}) },
